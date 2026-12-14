@@ -211,6 +211,14 @@ class Sequencer:
         # purpose: never journalled, never seeded, so a reload or a restart
         # loses the pause AND its deadlines (the start it deferred survives,
         # in `_deferred`, and `async_reconcile` drains it).
+        #
+        # EMPTY whenever the season is OFF: the engine then governs no
+        # hand-operated switch (the booster pump's switch can drive the
+        # winter's Christmas lights). A manual ON is not added, the OFF
+        # transition drops every entry silently, and the ON transition adopts
+        # the governed switches it reads ON (`_adopt_switches_on`). Everything
+        # downstream — `manual_override`, `next_wakeup`, `_expire_manual`,
+        # `_rearm_spent` — reads an empty collection as its idle path.
         self._manual_on: dict[str, datetime | None] = {}
         self._zone_index = 0
         # The Story 3.2 gate: False while a restored in-flight run (or an
@@ -254,12 +262,18 @@ class Sequencer:
         THE paused state, read-only (AD-6): the cycle-status sensor projects
         it, and `request_cycle`, `_pop_deferred` and `_check_missed` gate on
         it. True from the first hand-opened switch until the last one is
-        released, and there are exactly TWO ways one is released: it is
+        released, and there are exactly THREE ways one is released: it is
         observed OFF (by the operator's hand, by the cycle's own boundary
-        command or by the switch dropping out of Home Assistant), or its
-        safety deadline expires and the engine closes it itself (Story 3.5).
-        A spent deadline does NOT release anything — the switch is still
-        held, so this stays True.
+        command or by the switch dropping out of Home Assistant), its safety
+        deadline expires and the engine closes it itself (Story 3.5), or the
+        season is turned OFF, which drops every hold without commanding
+        anything. A spent deadline does NOT release anything — the switch is
+        still held, so this stays True.
+
+        Always False while the season is OFF: the engine then governs no
+        hand-operated switch, so a switch hand-ON in winter is never held.
+        Turning the season ON holds every governed switch it finds ON that
+        the running cycle does not (`_adopt_switches_on`).
         """
         return bool(self._manual_on)
 
@@ -297,7 +311,7 @@ class Sequencer:
         """
         return tuple(self._history)
 
-    async def async_set_season(self, *, enabled: bool, now: datetime) -> bool:  # noqa: ARG002
+    async def async_set_season(self, *, enabled: bool, now: datetime) -> bool:
         """Turn the season on or off; return True iff the value changed.
 
         Setting it to the value it already has is NOT an error and writes
@@ -323,10 +337,19 @@ class Sequencer:
         the day credit are never touched here. This is the ONLY caller of
         `forget_rain`.
 
-        `now` is accepted for symmetry with every other engine entry point and
-        is deliberately unused: the engine never reads a clock of its own
-        (AD-1), and a later season-transition record would take its instant
-        from here rather than from a new parameter.
+        The season is also the boundary of the manual-override watch (Stories
+        3.4/3.5): with the season OFF the engine governs no hand-operated
+        switch — the booster pump's switch can drive the winter's Christmas
+        lights. Turning it OFF therefore drops every held entry of
+        `_manual_on` SILENTLY: nothing is commanded, nothing is reported, no
+        anomaly already raised is cleared, and the switches stay physically
+        as they are. Turning it ON adopts every governed switch read ON that
+        the running cycle does not hold, as hand-opened at `now`
+        (`_adopt_switches_on`), so a switch left ON over the winter is bounded
+        by the safety timeout from the first instant of the season.
+
+        `now` is the instant of that adoption — its deadlines are counted
+        from it. The engine never reads a clock of its own (AD-1).
         """
         async with self._lock:
             if self._season_enabled == enabled:
@@ -334,10 +357,56 @@ class Sequencer:
             self._season_enabled = enabled
             if enabled:
                 self._ledger.forget_rain()
+                await self._adopt_switches_on(now)
             else:
                 self._deferred.clear()
+                self._manual_on.clear()
             await self._save()
             return True
+
+    async def _adopt_switches_on(self, now: datetime) -> None:
+        """Hold every governed switch found ON at the season-ON instant (Q1).
+
+        Called from inside the lock, on an actual OFF→ON change only. With
+        the season OFF the engine governs no hand-operated switch at all, so
+        a pump left ON over the winter (the operator's Christmas lights on
+        the booster pump's switch) is in nobody's hands. Turning the season
+        ON must not let it run unbounded in season: each governed switch
+        read ON is adopted exactly as if it had been hand-opened NOW — held,
+        with a fresh deadline of `now` + the timeout — and times out and is
+        reported like any hand-open from there.
+
+        Three things are never adopted:
+
+        - a switch the RUNNING cycle holds (`_run_holds`): a run-now's pump
+          and live valve are the cycle's, not the operator's;
+        - a switch whose read raises or answers None: a doubtful read is no
+          evidence of a hand-open, and nothing is reported for it;
+        - anything at all before `async_reconcile` has run (Story 3.2), the
+          same no-op `async_switch_observed` answers until then.
+
+        An entity already held is left alone, so a manual-ON observation that
+        landed while a read was awaited keeps its own deadline. Each adoption
+        is ONE synchronous statement straight after its read, like every
+        other `_manual_on` mutation. The FIRST hold hands a PENDING scheduled
+        run back to `_deferred`, exactly as the first hand-open does.
+        """
+        if not self._reconciled:
+            return
+        first = not self._manual_on
+        for entity_id in self.plan.governed_entities:
+            try:
+                is_on = await self._switches.async_is_on(entity_id)
+            except Exception:  # noqa: BLE001 — a doubtful read adopts nothing, never a crash
+                is_on = None
+            if is_on is not True or entity_id in self._manual_on:
+                continue
+            run = self._run
+            if run is not None and self._run_holds(entity_id, run, now):
+                continue
+            self._manual_on[entity_id] = self._manual_deadline(now)
+        if first and self._manual_on:
+            await self._defer_pending_run()
 
     async def async_switch_observed(
         self,
@@ -397,6 +466,21 @@ class Sequencer:
         like `advance` and `async_run_now`. A valve found open at boot is the
         reconciler's orphan pass, not the pause's business.
 
+        `_season_enabled` is read before the lock too, and gates the manual-ON
+        branch only: with the season OFF the engine governs no hand-operated
+        switch — no pause, no deadline, no close, no anomaly — so the booster
+        pump's switch can drive the winter's Christmas lights. This reverses
+        spec-3-5 Decision 3's "season OFF" row on purpose. The release branch
+        needs no gate: the OFF transition empties `_manual_on`, so an OFF
+        observed in winter finds nothing to release. A season flip racing an
+        observation is decided by whichever runs first — the OFF transition's
+        clear runs under the lock, after any add made before it, and the ON
+        transition's adoption (`_adopt_switches_on`) leaves an entry an
+        observation already added alone. The add's own lock-side effect can
+        still be queued behind a season OFF: the OFF then clears the add
+        first, and `_defer_pending_run` finds `_manual_on` empty and hands
+        nothing back, so a PENDING run stays where it is.
+
         On the FIRST hand-opened switch a PENDING run — one that has
         commanded nothing — is handed back to `_deferred` as
         `(kind, configured_start)`: the invariant is that no PENDING
@@ -413,7 +497,7 @@ class Sequencer:
         if not self._reconciled:
             return
         if manual and is_on:
-            if entity_id in self._manual_on:
+            if not self._season_enabled or entity_id in self._manual_on:
                 return
             first = not self._manual_on
             self._manual_on[entity_id] = self._manual_deadline(now)
@@ -465,9 +549,20 @@ class Sequencer:
         between them. Honouring run-now while paused is Decision 2.
 
         A RUNNING cycle is untouched: it finishes its zones.
+
+        Nothing is handed back once no hold remains. The caller mutated
+        `_manual_on` before waiting for the lock, and a season OFF queued
+        ahead of it may have emptied the set (and `_deferred`) meanwhile:
+        deferring then would park a scheduled run with no pause to end it,
+        to be popped and dispatched with the season OFF.
         """
         run = self._run
-        if run is None or run.status is not CycleStatus.PENDING or run.manual:
+        if (
+            not self._manual_on
+            or run is None
+            or run.status is not CycleStatus.PENDING
+            or run.manual
+        ):
             return
         self._deferred.append((run.kind, run.configured_start))
         self._run = None
@@ -647,7 +742,9 @@ class Sequencer:
           the switches an operator is holding open. `None` values are SKIPPED
           and that is load-bearing: a spent deadline (Decision 2) left in the
           past would be named for ever, re-armed on a past instant and fired
-          at once, in a loop.
+          at once, in a loop. With the season OFF there are none at all:
+          the engine holds no hand-operated switch then, so an off-season
+          controller names no deadline and no timer is armed for one.
 
         Taking the minimum is also what keeps a zone boundary from being
         pre-empted OR missed: a deadline inside a slot is served in its own

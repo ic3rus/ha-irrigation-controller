@@ -117,10 +117,13 @@ async def test_next_wakeup_is_a_minimum_over_every_branch() -> None:
     await manual_on(later, VALVE_1, aware(6, 30))
     assert later.next_wakeup(aware(6, 30)) == MORNING_END
 
-    # Season OFF: the idle branch used to short-circuit to None.
+    # Season OFF: the idle branch still short-circuits to None, and no
+    # deadline can outvote it — with the season off the engine holds no
+    # hand-operated switch, so the hand-open below mints none.
     off_season, _, _, _ = make_sequencer(season_enabled=False)
     await manual_on(off_season, VALVE_1, aware(6, 30))
-    assert off_season.next_wakeup(aware(6, 30)) == aware(7)
+    assert off_season.manual_override is False
+    assert off_season.next_wakeup(aware(6, 30)) is None
 
     # A plan with no zones: the other idle short-circuit.
     zoneless, _, _, _ = make_sequencer(make_plan(manual_timeout_s=MANUAL_TIMEOUT_S))
@@ -492,17 +495,24 @@ async def test_a_hand_close_also_asks_the_watchdog_before_draining() -> None:
     assert switches.commands == [("on", PUMP), ("on", VALVE_1)]
 
 
-async def test_the_deadline_is_still_served_with_the_season_off() -> None:
-    """Matrix row 12: the valve closes, the anomaly fires, nothing is watered."""
+async def test_no_deadline_is_minted_with_the_season_off() -> None:
+    """Season OFF releases the governed switches (reverses spec-3-5 row 12).
+
+    The winter use case: the booster pump is unplugged and its switch drives
+    the Christmas lights. A hand-ON is not held, so nothing ever closes it
+    and nothing is reported — however long the clock runs.
+    """
     sequencer, switches, _, anomalies = make_sequencer(season_enabled=False)
     await manual_on(sequencer, VALVE_1, aware(6, 30))
 
-    await sequencer.advance(aware(7))
+    assert sequencer.manual_override is False
+    assert sequencer.next_wakeup(aware(6, 30)) is None
 
-    assert switches.commands == [("off", VALVE_1)]
-    assert [kind for kind, _ in anomalies.reports] == [
-        AnomalyKind.MANUAL_VALVE_TIMEOUT,
-    ]
+    await sequencer.advance(aware(7))
+    await sequencer.advance(aware(6, 30) + timedelta(hours=24))
+
+    assert switches.commands == []
+    assert anomalies.reports == []
     assert sequencer.manual_override is False
     assert sequencer.current_run is None
 
