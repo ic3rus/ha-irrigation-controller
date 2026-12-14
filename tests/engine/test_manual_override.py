@@ -13,9 +13,11 @@ to one.
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from custom_components.ha_irrigation_controller.engine.plan import CycleKind
+from custom_components.ha_irrigation_controller.engine.ports import AnomalyKind
 from custom_components.ha_irrigation_controller.engine.runs import CycleStatus
 from custom_components.ha_irrigation_controller.engine.sequencer import Sequencer
 from tests.engine.common import (
@@ -600,3 +602,258 @@ async def test_cancel_is_honoured_while_paused_and_leaves_the_queue_clear() -> N
     assert sequencer.current_run is None
     assert sequencer.deferred_kinds == ()
     assert sequencer.manual_override is True
+
+
+# --------------------------------------------------------------------------
+# The season is the boundary: OFF releases the governed switches
+# --------------------------------------------------------------------------
+
+
+async def test_a_hand_on_in_winter_is_never_held_nor_closed() -> None:
+    """Season OFF: the booster pump's switch drives the Christmas lights.
+
+    Not held, no deadline named, and 24 h of virtual time later nothing has
+    been commanded and nothing reported.
+    """
+    sequencer, switches, journal, anomalies = make_sequencer(season_enabled=False)
+    switches.states[PUMP] = True
+
+    await manual_on(sequencer, PUMP, aware(18))
+
+    assert sequencer.manual_override is False
+    assert sequencer.next_wakeup(aware(18)) is None
+
+    clock = VirtualClock(aware(18))
+    for _ in range(24):
+        clock.advance_to(clock.now() + timedelta(hours=1))
+        await sequencer.advance(clock.now())
+
+    assert switches.commands == []
+    assert switches.states[PUMP] is True
+    assert anomalies.reports == []
+    assert journal.snapshots == []
+    assert sequencer.manual_override is False
+
+
+async def test_turning_the_season_off_drops_every_hold_silently() -> None:
+    """Season OFF while held: no close, no anomaly, the switch stays ON."""
+    sequencer, switches, _, anomalies = make_sequencer()
+    switches.states[VALVE_1] = True
+    await manual_on(sequencer, VALVE_1, aware(6, 30))
+    assert sequencer.manual_override is True
+
+    assert await sequencer.async_set_season(enabled=False, now=aware(6, 40)) is True
+
+    assert sequencer.manual_override is False
+    assert sequencer.next_wakeup(aware(6, 40)) is None
+
+    await sequencer.advance(aware(7))
+    await sequencer.advance(aware(8))
+
+    assert switches.commands == []
+    assert switches.states[VALVE_1] is True
+    assert anomalies.reports == []
+    # The season save's own journal-health clear, and nothing else.
+    assert [kind for kind, _ in anomalies.clears] == [
+        AnomalyKind.JOURNAL_SAVE_FAILED,
+    ]
+
+
+async def test_a_hand_off_in_winter_is_a_no_op() -> None:
+    """Season OFF: a hand-close releases nothing, because nothing is held."""
+    sequencer, switches, journal, anomalies = make_sequencer(season_enabled=False)
+
+    await observed_off(sequencer, PUMP, aware(18))
+
+    assert sequencer.manual_override is False
+    assert switches.commands == []
+    assert anomalies.reports == []
+    assert journal.snapshots == []
+
+
+async def test_a_winter_run_now_ignores_a_hand_opened_valve() -> None:
+    """Season OFF: run-now still runs, and another valve hand-opened is not held."""
+    sequencer, switches, _, anomalies = make_sequencer(season_enabled=False)
+    clock = VirtualClock(aware(6, 40))
+    assert await sequencer.async_run_now(CycleKind.MORNING, clock.now()) is True
+    await sequencer.advance(clock.now())
+
+    await manual_on(sequencer, VALVE_2, aware(6, 42))
+
+    assert sequencer.manual_override is False
+
+    await run_to_idle(sequencer, clock)
+
+    finished = sequencer.last_run
+    assert finished is not None
+    assert finished.status is CycleStatus.COMPLETED
+    assert finished.manual is True
+    assert switches.commands == [
+        ("on", PUMP),
+        ("on", VALVE_1),
+        ("off", VALVE_1),
+        ("on", VALVE_2),
+        ("off", VALVE_2),
+        ("off", PUMP),
+    ]
+    assert anomalies.reports == []
+
+
+async def test_a_season_off_queued_ahead_of_a_first_hold_defers_nothing() -> None:
+    """The add lands before the lock, the OFF clears it, the defer finds no hold.
+
+    Without the guard the PENDING scheduled run would be parked in
+    `_deferred` with no pause and the season OFF, then popped and dispatched.
+    """
+    sequencer, switches, _, _ = make_sequencer()
+    await sequencer.request_cycle(CycleKind.MORNING, aware(6, 55))
+    run = sequencer.current_run
+    assert run is not None
+    assert run.status is CycleStatus.PENDING
+    lock = sequencer._lock  # noqa: SLF001 — the race IS the contract under test
+
+    await lock.acquire()
+    season_off = asyncio.ensure_future(
+        sequencer.async_set_season(enabled=False, now=aware(6, 56)),
+    )
+    await asyncio.sleep(0)
+    opened = asyncio.ensure_future(manual_on(sequencer, VALVE_1, aware(6, 56, 1)))
+    await asyncio.sleep(0)
+    lock.release()
+    await asyncio.gather(season_off, opened)
+
+    assert sequencer.current_run is run
+    assert sequencer.deferred_kinds == ()
+    assert sequencer.manual_override is False
+    assert switches.commands == []
+
+
+async def test_turning_the_season_on_adopts_a_pump_left_on() -> None:
+    """Q1: a switch ON at the season-ON instant counts as hand-opened then.
+
+    The acceptance case: the pump left ON over the winter is commanded OFF
+    once, 30 minutes after the season came back, and reported.
+    """
+    sequencer, switches, _, anomalies = make_sequencer(season_enabled=False)
+    switches.states[PUMP] = True
+    clock = VirtualClock(aware(6))
+
+    assert await sequencer.async_set_season(enabled=True, now=clock.now()) is True
+
+    assert sequencer.manual_override is True
+    deadline = aware(6, 30)
+    assert sequencer.next_wakeup(clock.now()) == deadline
+    assert switches.commands == []
+
+    clock.advance_to(deadline)
+    await sequencer.advance(clock.now())
+
+    assert switches.commands == [("off", PUMP)]
+    assert anomalies.reports == [
+        (AnomalyKind.MANUAL_VALVE_TIMEOUT, {"zone_id": None, "entity_id": PUMP}),
+    ]
+    assert sequencer.manual_override is False
+
+
+async def test_a_mid_season_off_on_re_quotes_the_deadline_from_the_on() -> None:
+    """The hold dropped at season OFF comes back at season ON, counted afresh."""
+    sequencer, switches, _, _ = make_sequencer()
+    switches.states[VALVE_1] = True
+    await manual_on(sequencer, VALVE_1, aware(6, 30))
+
+    await sequencer.async_set_season(enabled=False, now=aware(6, 40))
+    await sequencer.async_set_season(enabled=True, now=aware(6, 50))
+
+    assert sequencer.manual_override is True
+    assert sequencer.next_wakeup(aware(6, 50)) == aware(7, 20)
+
+
+async def test_turning_the_season_on_hands_a_pending_run_back() -> None:
+    """The first adoption opens the pause like a first hand-open does."""
+    sequencer, switches, journal, _ = make_sequencer()
+    await sequencer.request_cycle(CycleKind.MORNING, aware(6, 55))
+    run = sequencer.current_run
+    assert run is not None
+    assert run.status is CycleStatus.PENDING
+    # Season OFF leaves the run alone; season ON then finds the pump ON.
+    await sequencer.async_set_season(enabled=False, now=aware(6, 56))
+    switches.states[PUMP] = True
+
+    await sequencer.async_set_season(enabled=True, now=aware(6, 57))
+
+    assert sequencer.manual_override is True
+    assert sequencer.current_run is None
+    assert sequencer.deferred_kinds == (CycleKind.MORNING,)
+    assert journal.snapshots[-1]["deferred"] == [
+        {"kind": "morning", "reference": "2026-07-31T05:00:00+00:00"},
+    ]
+    assert switches.commands == []
+
+
+async def test_turning_the_season_on_spares_what_the_run_now_holds() -> None:
+    """The running cycle's pump and live valve are the cycle's, not a hand's."""
+    sequencer, switches, _, anomalies = make_sequencer(season_enabled=False)
+    clock = VirtualClock(aware(6, 40))
+    assert await sequencer.async_run_now(CycleKind.MORNING, clock.now()) is True
+    await sequencer.advance(clock.now())
+    assert switches.states == {PUMP: True, VALVE_1: True}
+
+    assert await sequencer.async_set_season(enabled=True, now=aware(6, 41)) is True
+
+    assert sequencer.manual_override is False
+
+    await run_to_idle(sequencer, clock)
+
+    finished = sequencer.last_run
+    assert finished is not None
+    assert finished.status is CycleStatus.COMPLETED
+    assert anomalies.reports == []
+
+
+async def test_turning_the_season_on_skips_an_unreadable_switch() -> None:
+    """A read that raises or answers None adopts nothing and reports nothing."""
+    sequencer, switches, _, anomalies = make_sequencer(season_enabled=False)
+    switches.states[PUMP] = True
+    switches.reads_raising = {VALVE_1}
+    switches.states[VALVE_2] = None
+
+    await sequencer.async_set_season(enabled=True, now=aware(6))
+
+    assert switches.reads == [PUMP, VALVE_1, VALVE_2]
+    assert anomalies.reports == []
+
+    await sequencer.advance(aware(6, 30))
+
+    # Only the pump was held, so only the pump is closed.
+    assert switches.commands == [("off", PUMP)]
+    assert [kind for kind, _ in anomalies.reports] == [
+        AnomalyKind.MANUAL_VALVE_TIMEOUT,
+    ]
+
+
+async def test_turning_the_season_on_before_reconciliation_adopts_nothing() -> None:
+    """Like an observation, the adoption is a no-op until `async_reconcile`."""
+    sequencer, switches, _, _ = make_sequencer(
+        season_enabled=False,
+        run_unreadable={},
+    )
+    switches.states[PUMP] = True
+
+    assert await sequencer.async_set_season(enabled=True, now=aware(6)) is True
+
+    assert sequencer.manual_override is False
+    assert switches.reads == []
+
+
+async def test_turning_the_season_on_with_everything_off_is_unchanged() -> None:
+    """Nothing ON: no hold, no command, one save — exactly as before."""
+    sequencer, switches, journal, anomalies = make_sequencer(season_enabled=False)
+    switches.states.update({PUMP: False, VALVE_1: False, VALVE_2: False})
+
+    assert await sequencer.async_set_season(enabled=True, now=aware(6)) is True
+
+    assert sequencer.manual_override is False
+    assert switches.commands == []
+    assert anomalies.reports == []
+    assert len(journal.snapshots) == 1
+    assert journal.snapshots[0]["season_enabled"] is True

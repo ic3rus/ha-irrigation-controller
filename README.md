@@ -388,6 +388,20 @@ running one is dropped.
 **A cycle already running is not stopped** — it completes normally, pump-off
 included. Use `cancel_cycle` for that.
 
+**With the season off, the controller lets go of its switches.** Switching
+the pump or a valve by hand no longer pauses anything, no
+[safety timeout](#the-safety-timeout) runs and nothing is ever switched off for
+you — so in winter you can unplug the booster pump and reuse its switch for the
+outdoor Christmas lights. Turning the season off while you are holding a switch
+open by hand drops that hold silently: the switch stays as it is, nothing is
+notified. Turning the season **on** picks up every pump or valve it finds
+**on** as if you had just opened it by hand — the scheduler pauses and its
+safety timeout starts counting from that moment — so a switch left on over the
+winter is switched off by the timeout rather than left running into the
+season. A cycle running at that moment keeps what it is using — its pump and
+the valve of the zone it is watering — and those are left to that cycle. See
+[Manual control on site](#manual-control-on-site).
+
 The same state is exposed as a switch entity on the controller device, so
 `switch.turn_on` / `switch.turn_off` on it does exactly the same thing. The
 setting is stored in the integration's own journal, not in its configuration,
@@ -774,6 +788,16 @@ The **Cycle status** sensor carries the whole thing as one attribute,
 `manual_override`: `true` while the scheduler is paused, `false` otherwise.
 There is no extra entity to add to a dashboard.
 
+**All of this needs the season on.** With the
+[season off](#ha_irrigation_controllerset_season) the controller watches
+nothing by hand: switching the pump or a valve on or off pauses nothing,
+starts no safety timeout and is never undone — which is what lets the booster
+pump's switch drive the Christmas lights in winter. Turning the season off
+ends a pause in force without commanding anything, and turning it on again
+treats every pump or valve it finds on as opened by hand at that moment —
+except what a cycle running at that moment is using: its pump and the valve of
+the zone it is watering.
+
 Two limits worth knowing:
 
 - **Detection is best-effort.** Home Assistant cannot guarantee that every
@@ -837,6 +861,13 @@ it in Repairs.
   on site.
 - **The pump counts too.** Opening it by hand pauses the scheduler and gets
   the same deadline as a valve.
+- **Only while the season is on.** With the season off nothing gets a
+  deadline and nothing is ever switched off for you — winter lights on the
+  pump's switch stay on. Turning the season off cancels any deadline counting
+  down, silently. Turning it back on gives every pump or valve found on a
+  fresh deadline counted from that moment, so after 30 minutes (by default) a
+  pump left on over the winter is switched off and `manual_valve_timeout` is
+  raised.
 
 Three limits, and none of them is a bug:
 
